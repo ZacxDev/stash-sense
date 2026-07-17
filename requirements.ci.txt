@@ -5,6 +5,7 @@
 fastapi>=0.100.0,<1
 httpx>=0.25.0,<1
 uvicorn[standard]>=0.23.0,<1
+python-multipart>=0.0.9,<1  # multipart/form-data uploads for POST /identify/file
 pydantic>=2.0.0,<3
 python-dotenv>=1.0.0,<2
 requests>=2.28.0,<3

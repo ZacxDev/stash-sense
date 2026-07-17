@@ -7,21 +7,31 @@ using face recognition with optional multi-signal matching (body, tattoo).
 import asyncio
 import base64
 import logging
+import os
+import tempfile
 import time
 from collections import defaultdict
 from typing import Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 import face_config
 from recognizer import FaceRecognizer, PerformerMatch, RecognitionResult
-from embeddings import load_image
+from embeddings import load_image, load_image_from_path
 from frame_extractor import (
     FrameExtractionConfig,
+    extract_frames,
     extract_frames_from_stash_scene,
     check_ffmpeg_available,
+)
+from file_identification import (
+    infer_media_type,
+    probe_duration_sec,
+    probe_is_video,
+    run_image_pipeline,
+    run_video_pipeline,
 )
 from matching import MatchingConfig
 from scene_matcher import (
@@ -1135,3 +1145,240 @@ async def identify_scene(request: SceneIdentifyRequest, _=Depends(require_db_ava
         timing=timing_data,
         multi_signal_used=ms_used,
     )
+
+
+# ==================== File Upload Identification ====================
+#
+# POST /identify/file lets a caller face-identify an ARBITRARY uploaded media
+# file (video or image) that is not a Stash scene -- e.g. rendered media from the
+# remix publish pipeline. It reuses the exact detection/embedding/match pipeline
+# as /identify/scene (via file_identification.run_*_pipeline) but sources frames
+# from a local temp file rather than a Stash stream.
+#
+# Isolation: this endpoint is a synchronous one-off. It NEVER enqueues or touches
+# the fingerprint_generation job queue or the whole-library scan, and it persists
+# nothing. The CPU/GPU-heavy detection runs in a threadpool (asyncio.to_thread)
+# so the event loop -- and the /health liveness probe -- stay responsive while a
+# scan is in flight.
+
+# Reject uploads larger than this (streamed to disk, never buffered whole).
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
+_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB read chunks
+
+
+class FilePersonResult(BaseModel):
+    """A performer matched in the uploaded media."""
+    performer_id: str = Field(description="StashDB performer UUID")
+    name: str = Field(description="Performer name")
+    confidence: float = Field(description="Match confidence (0-1, higher is better)")
+
+
+class FileIdentifyResponse(BaseModel):
+    """Response for POST /identify/file."""
+    faces_detected: int = Field(description="Total faces detected across the media")
+    persons: list[FilePersonResult] = Field(
+        default_factory=list,
+        description="Matched performers (empty when nothing matched -- still a 200)",
+    )
+    media_type: str = Field(description="Resolved media type: 'video' or 'image'")
+
+
+async def _stream_upload_to_temp(file: UploadFile) -> str:
+    """Stream an UploadFile to a temp file, enforcing MAX_UPLOAD_BYTES.
+
+    Returns the temp file path. Raises HTTPException(413) if the upload exceeds
+    the cap (temp file is cleaned up first). The whole file is never held in
+    memory -- it is copied to disk in bounded chunks.
+    """
+    suffix = ""
+    if file.filename and "." in file.filename:
+        suffix = file.filename[file.filename.rfind("."):][:16]
+
+    fd, temp_path = tempfile.mkstemp(prefix="identify-file-", suffix=suffix)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Upload exceeds maximum size of "
+                            f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
+                        ),
+                    )
+                out.write(chunk)
+    except HTTPException:
+        _safe_unlink(temp_path)
+        raise
+    except Exception as e:
+        _safe_unlink(temp_path)
+        raise HTTPException(status_code=400, detail=f"Failed to read upload: {e}")
+
+    if total == 0:
+        _safe_unlink(temp_path)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    return temp_path
+
+
+def _safe_unlink(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+@router.post("/identify/file", response_model=FileIdentifyResponse)
+async def identify_file(
+    file: Optional[UploadFile] = File(None),
+    num_frames: Optional[int] = Form(None),
+    media_type: Optional[str] = Form(None),
+    _=Depends(require_db_available),
+):
+    """Identify performers in an arbitrary uploaded media file.
+
+    Accepts ``multipart/form-data`` with a ``file`` field (video: mp4/webm/mov/...
+    or image: jpg/png/webp/...). Optional form fields: ``num_frames`` (video frame
+    sample count, default from face_config/settings) and ``media_type``
+    (``video``|``image``; otherwise inferred from content-type/extension, then
+    probed).
+
+    Runs the same face detection + embedding + DB matching as ``/identify/scene``
+    on the uploaded bytes. Returns matched performers; an empty ``persons`` list
+    (no match) is a valid 200.
+    """
+    if file is None or not (file.filename or file.content_type):
+        raise HTTPException(status_code=400, detail="Missing 'file' upload field")
+
+    # Validate an explicitly-requested media_type up front.
+    requested_type = media_type.lower().strip() if media_type else None
+    if requested_type is not None and requested_type not in ("video", "image"):
+        raise HTTPException(
+            status_code=415,
+            detail="media_type must be 'video' or 'image'",
+        )
+
+    temp_path: Optional[str] = None
+    try:
+        # Stream to disk first (enforces the size cap without buffering in RAM).
+        temp_path = await _stream_upload_to_temp(file)
+
+        # Resolve media type: explicit override -> content-type/extension -> probe.
+        resolved_type = requested_type or infer_media_type(
+            file.content_type, file.filename
+        )
+        if resolved_type is None:
+            # Fall back to probing the bytes on disk.
+            if await asyncio.to_thread(probe_is_video, temp_path):
+                resolved_type = "video"
+            else:
+                # Try decoding as an image before giving up.
+                try:
+                    await asyncio.to_thread(load_image_from_path, temp_path)
+                    resolved_type = "image"
+                except Exception:
+                    raise HTTPException(
+                        status_code=415,
+                        detail=(
+                            "Unsupported media type: could not interpret upload "
+                            "as a video or image"
+                        ),
+                    )
+
+        if resolved_type == "image":
+            try:
+                image = await asyncio.to_thread(load_image_from_path, temp_path)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Could not decode image: {e}",
+                )
+            try:
+                faces_detected, persons = await asyncio.to_thread(
+                    run_image_pipeline,
+                    _recognizer,
+                    image,
+                    top_k=face_config.TOP_K,
+                    max_distance=face_config.MAX_DISTANCE,
+                    min_face_confidence=face_config.MIN_FACE_CONFIDENCE,
+                    min_face_size=face_config.MIN_FACE_SIZE,
+                )
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Face identification failed: {e}",
+                )
+        else:  # video
+            if not check_ffmpeg_available():
+                raise HTTPException(status_code=503, detail="ffmpeg not available")
+
+            duration_sec = await asyncio.to_thread(probe_duration_sec, temp_path)
+            if not duration_sec:
+                raise HTTPException(
+                    status_code=415,
+                    detail="Could not read video (no decodable duration)",
+                )
+
+            resolved_frames = _resolve_num_frames(num_frames)
+            config = FrameExtractionConfig(
+                num_frames=resolved_frames,
+                start_offset_pct=face_config.START_OFFSET_PCT,
+                end_offset_pct=face_config.END_OFFSET_PCT,
+                min_face_size=face_config.MIN_FACE_SIZE,
+                min_face_confidence=face_config.MIN_FACE_CONFIDENCE,
+            )
+
+            # extract_frames offloads each ffmpeg seek to a threadpool internally.
+            extraction = await extract_frames(
+                temp_path, duration_sec, api_key=None, config=config
+            )
+
+            try:
+                faces_detected, persons = await asyncio.to_thread(
+                    run_video_pipeline,
+                    _recognizer,
+                    extraction.frames,
+                    top_k=face_config.TOP_K,
+                    max_distance=face_config.MAX_DISTANCE,
+                    min_face_confidence=face_config.MIN_FACE_CONFIDENCE,
+                    min_face_size=face_config.MIN_FACE_SIZE,
+                    cluster_threshold=face_config.CLUSTER_THRESHOLD,
+                )
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Face identification failed: {e}",
+                )
+
+        return FileIdentifyResponse(
+            faces_detected=faces_detected,
+            persons=[FilePersonResult(**p) for p in persons],
+            media_type=resolved_type,
+        )
+    finally:
+        _safe_unlink(temp_path)
+
+
+def _resolve_num_frames(requested: Optional[int]) -> int:
+    """Resolve the video frame count: request override -> settings -> default.
+
+    Mirrors identify_scene's resolution so file uploads sample the same way as
+    scene identification. Clamped to the same [5, 120] bounds.
+    """
+    if requested is not None:
+        return max(5, min(120, int(requested)))
+
+    num_frames = face_config.NUM_FRAMES
+    try:
+        from settings import get_setting
+        num_frames = int(get_setting("num_frames"))
+    except (RuntimeError, KeyError, ValueError, TypeError):
+        pass
+    return max(5, min(120, num_frames))
