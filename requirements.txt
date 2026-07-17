@@ -22,6 +22,7 @@ mediapipe>=0.10.9
 fastapi>=0.100.0,<1
 uvicorn[standard]>=0.23.0,<1
 httpx>=0.25.0,<1
+python-multipart>=0.0.9,<1  # multipart/form-data uploads for POST /identify/file
 
 # Image processing
 pillow>=12.1.1,<13
